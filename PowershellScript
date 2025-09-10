@@ -1,0 +1,191 @@
+# ==============================================================================
+# Purpose:
+#   - Run silently (no UI), attach to an existing Excel (M365) instance or start one
+#   - Ensure a specific workbook is open and a specific sheet is active
+#   - Export to PDF on the Desktop with a unique, to-the-second timestamp
+#   - Be resilient to common 0x800A03EC causes (default printer, optional params)
+#   - Clean up COM objects and avoid leaving hidden EXCEL.EXE processes
+# ==============================================================================
+
+# -----------------------------
+# USER SETTINGS
+# -----------------------------
+$excelFilePath   = "C:\Path\To\Your\File.xlsx"  # Full path to the workbook you want to export
+$targetSheetName = "Sheet1"                     # Name of the worksheet that should be active/exported
+
+# -----------------------------
+# HELPER: Ensure a default printer exists for the user profile
+# Excel renders via a printer device even for PDF; no default printer often causes 0x800A03EC.
+# Returns $true if a default printer is set (or we successfully set one), otherwise $false.
+# -----------------------------
+function Ensure-DefaultPrinter {
+    try {
+        # Is there already a default printer?
+        $default = Get-CimInstance Win32_Printer | Where-Object { $_.Default } | Select-Object -First 1
+        if ($null -ne $default) { return $true }
+
+        # No default: try to make "Microsoft Print to PDF" the default if present.
+        $msPdf = Get-CimInstance Win32_Printer | Where-Object { $_.Name -eq 'Microsoft Print to PDF' } | Select-Object -First 1
+        if ($msPdf) {
+            # Use classic WMI call to set default (the CIM class doesn’t expose SetDefaultPrinter).
+            $null = (Get-WmiObject -Class Win32_Printer -Filter "Name='Microsoft Print to PDF'").SetDefaultPrinter()
+            Start-Sleep -Milliseconds 200  # brief pause to let Windows register it
+            return $true
+        }
+    } catch {
+        # Ignore and let caller handle a $false
+    }
+    return $false
+}
+
+# -----------------------------
+# EXCEL CONSTANTS & PLACEHOLDERS
+# -----------------------------
+$xlTypePDF         = 0  # XlFixedFormatType.xlTypePDF
+$xlQualityStandard = 0  # XlFixedFormatQuality.xlQualityStandard
+$Missing           = [Type]::Missing  # Correct placeholder for COM optional parameters (avoid $null)
+
+# -----------------------------
+# FLAGS to track what we started/opened (for proper cleanup later)
+# -----------------------------
+$excelWasRunning = $true   # Assume Excel was already running; corrected if we need to start it
+$workbookWasOpen = $true   # Assume workbook was already open; corrected if we need to open it
+
+# -----------------------------
+# ATTACH TO EXISTING EXCEL OR START A HIDDEN INSTANCE
+# -----------------------------
+try {
+    # If an Excel instance exists, attach to it.
+    $excel = [Runtime.InteropServices.Marshal]::GetActiveObject("Excel.Application")
+} catch {
+    # Otherwise start a new, invisible instance and suppress prompts.
+    $excelWasRunning = $false
+    $excel = New-Object -ComObject Excel.Application
+    $excel.Visible = $false          # Keep Excel hidden (silent)
+    $excel.DisplayAlerts = $false    # Suppress dialogs (e.g., save prompts)
+}
+
+# -----------------------------
+# RESOLVE THE TARGET WORKBOOK PATH AND FIND/OPEN IT
+# -----------------------------
+$targetPath = (Get-Item $excelFilePath).FullName.ToLower()  # Canonicalize for reliable comparison
+$workbook   = $null
+
+# Search currently open workbooks for a match by FullName
+foreach ($wb in $excel.Workbooks) {
+    if ($wb.FullName.ToLower() -eq $targetPath) {
+        $workbook = $wb
+        break
+    }
+}
+
+# If not already open, open it (read-only) to avoid save prompts and file locks.
+if (-not $workbook) {
+    $workbookWasOpen = $false
+    # Use $Missing for COM optional params; third param 'ReadOnly' is True
+    $workbook = $excel.Workbooks.Open($excelFilePath, $Missing, $true)
+}
+
+# -----------------------------
+# ACTIVATE THE TARGET SHEET
+# If the sheet isn’t found, we’ll fall back later to export the whole workbook.
+# -----------------------------
+$sheet = $null
+try {
+    $sheet = $workbook.Sheets.Item($targetSheetName)
+    $sheet.Activate()  # Ensure it is the active sheet (useful for some page setup scenarios)
+} catch {
+    # Swallow the error—$sheet stays $null and we’ll export the workbook instead.
+}
+
+# -----------------------------
+# BUILD A UNIQUE PDF PATH ON THE USER'S DESKTOP
+# -----------------------------
+$desktop   = [Environment]::GetFolderPath('Desktop')                  # Current user’s Desktop
+$timestamp = Get-Date -Format "yyyyMMdd_HHmmss"                       # Unique to-the-second
+$baseName  = [IO.Path]::GetFileNameWithoutExtension($excelFilePath)   # Source file base name
+$pdfPath   = Join-Path $desktop ("{0}_{1}.pdf" -f $baseName, $timestamp)
+
+# -----------------------------
+# SAFETY CHECK: ENSURE A DEFAULT PRINTER EXISTS
+# (If false, Excel export often throws 0x800A03EC)
+# -----------------------------
+$printerOk = Ensure-DefaultPrinter | Out-Null  # We don't need the boolean here; just ensure & continue
+
+# -----------------------------
+# EXPORT TO PDF
+# Strategy:
+#   1) Try exporting the single target sheet (if found)
+#   2) If that fails or the sheet wasn’t found, export the entire workbook
+# Notes:
+#   - Use [Type]::Missing for all optional params to avoid COM issues with $null
+#   - Set IgnorePrintAreas to $true to bypass problematic print area settings
+# -----------------------------
+$exportSucceeded = $false
+
+try {
+    if ($sheet -ne $null) {
+        # Export just the sheet
+        $sheet.ExportAsFixedFormat(
+            $xlTypePDF,        # Type: PDF
+            $pdfPath,          # Output file
+            $xlQualityStandard,# Quality
+            $true,             # Include document properties
+            $true,             # Ignore print areas (prevents page setup edge cases)
+            $Missing,          # From page (Missing = let Excel decide)
+            $Missing,          # To page   (Missing = let Excel decide)
+            $false,            # OpenAfterPublish (stay silent)
+            $Missing           # FixedFormatExtClassPtr (rarely used; keep Missing)
+        )
+        $exportSucceeded = $true
+    }
+} catch {
+    # If exporting the sheet fails (e.g., 0x800A03EC), we fall back to the whole workbook below.
+}
+
+if (-not $exportSucceeded) {
+    # Fallback: Export the entire workbook
+    $workbook.ExportAsFixedFormat(
+        $xlTypePDF,         # Type: PDF
+        $pdfPath,           # Output file
+        $xlQualityStandard, # Quality
+        $true,              # Include document properties
+        $true,              # Ignore print areas
+        $Missing,           # From page
+        $Missing,           # To page
+        $false,             # OpenAfterPublish
+        $Missing            # FixedFormatExtClassPtr
+    )
+    $exportSucceeded = $true
+}
+
+# -----------------------------
+# CLEANUP
+# - Close the workbook only if this script opened it
+# - Quit Excel only if this script started it
+# - Release COM objects to avoid orphaned EXCEL.EXE processes
+# -----------------------------
+try {
+    if (-not $workbookWasOpen -and $workbook -ne $null) {
+        # Close without saving changes (False)
+        $workbook.Close($false) | Out-Null
+    }
+} catch { }
+
+try {
+    if (-not $excelWasRunning -and $excel -ne $null) {
+        $excel.Quit()
+    }
+} catch { }
+
+# Release COM references in reverse order of creation
+if ($sheet)    { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sheet) }
+if ($workbook) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($workbook) }
+if ($excel)    { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel) }
+
+# Encourage COM garbage collection
+[GC]::Collect()
+[GC]::WaitForPendingFinalizers()
+
+# Optional: emit the saved path for logging
+Write-Output "PDF saved to: $pdfPath"
